@@ -76,21 +76,34 @@ try {
     Set-OwnerOnlyTestAcl -Path $bearer -Directory $false
     Set-OwnerOnlyTestAcl -Path $proof -Directory $false
     Assert-FortisMachineSecretFiles -OwnerShellRoot $root -OwnerSecret $original -MachineBearer $bearer -MachineProof $proof
+    $ReleaseGuard=Join-Path $sourceRoot 'Assert-ReleasePrivateHost.ps1'
+    foreach($Path in @($root,$bearer,$proof)){
+        if((& $ReleaseGuard -Path $Path) -cne 'FORTIS_RELEASE_PRIVATE_HOST_PASS'){throw 'RELEASE_PRIVATE_HOST_FIXTURE_FAILED'}
+    }
 
     Assert-Denied 'MACHINE_SHELL_SECRET_PATH_REUSE_DENIED' {
         Assert-FortisMachineSecretFiles -OwnerShellRoot $root -OwnerSecret $original -MachineBearer $bearer -MachineProof $bearer
     }
 
-    $acl = Get-Acl -LiteralPath $proof
+    # Test fixture only: obtain just the discretionary ACL, not audit policy.
+    $acl = [IO.File]::GetAccessControl($proof,[Security.AccessControl.AccessControlSections]::Access)
     $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
     $broad = [Security.AccessControl.FileSystemAccessRule]::new(
         $users,[Security.AccessControl.FileSystemRights]::Read,
         [Security.AccessControl.AccessControlType]::Allow)
     $acl.AddAccessRule($broad)
-    Set-Acl -LiteralPath $proof -AclObject $acl
+    [IO.File]::SetAccessControl($proof,$acl)
+    $readback = [IO.File]::GetAccessControl($proof,[Security.AccessControl.AccessControlSections]::Access)
+    $broadRules = @($readback.GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]) |
+        Where-Object { $_.IdentityReference.Value -ceq $users.Value -and
+            $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+            ($_.FileSystemRights -band [Security.AccessControl.FileSystemRights]::Read) -eq [Security.AccessControl.FileSystemRights]::Read })
+    if ($broadRules.Count -lt 1) { throw 'SYNTHETIC_DACL_READBACK_FAILED' }
     Assert-Denied 'MACHINE_SHELL_SECRET_ACL_TOO_BROAD' {
         Assert-FortisMachineSecretFiles -OwnerShellRoot $root -OwnerSecret $original -MachineBearer $bearer -MachineProof $proof
     }
+    Assert-Denied 'MACHINE_SHELL_SECRET_ACL_TOO_BROAD' { & $ReleaseGuard -Path $proof }
+    Write-Host 'FORTIS_RELEASE_PRIVATE_HOST_WINDOWS_PASS'
     Write-Host 'MACHINE_SECRET_PATH_ACL_GUARD_WINDOWS_PASS'
 } finally {
     if (Test-Path -LiteralPath $fixture) {
