@@ -150,6 +150,24 @@ class MachineShellHTTPTests(unittest.TestCase):
                                            target="other")["state"],"NOT_FOUND")
         self.assertEqual(self.calls,["Get-Date"])
 
+    def test_shared_release_boundary_blocks_both_effect_routes_not_reads(self):
+        from fortis_powershell_executor.release_effect_boundary import HostEffectBoundary
+        from fortis_powershell_executor.release_handoff import ReleaseHandoffStore
+        root=Path(self.t.name)
+        # Windows opens the already provisioned private lock, never creates it.
+        (root/'effects.lock').touch(mode=0o600,exist_ok=False)
+        boundary=HostEffectBoundary(root/'effects.lock',trusted=lambda _:True,normal=lambda:True)
+        store=ReleaseHandoffStore(root/'release.sqlite3',key=KEY,admission=lambda *_:None,boundary=boundary,initialize=True)
+        self.worker.release_boundary=boundary
+        boundary.bind(store,self.worker)
+        with boundary.hold():
+            owner_payload={"requestId":REQUEST_ID,"command":"Get-Date"}
+            self.assertEqual(self.call("/owner-shell/v1/execute",owner_payload,token=OWNER_BEARER)[0],409)
+            self.assertEqual(self.call("/machine-shell/v1/execute",self.body())[0],409)
+            self.assertEqual(self.call("/owner-shell/v1/results/"+REQUEST_ID,token=OWNER_BEARER)[0],200)
+            self.assertEqual(self.call("/machine-shell/v1/results/"+REQUEST_ID)[0],200)
+        self.assertEqual(self.calls,[])
+
     def test_machine_route_disabled_by_default(self):
         self.server.machine_enabled=False
         status,_=self.call("/machine-shell/v1/execute",self.body())

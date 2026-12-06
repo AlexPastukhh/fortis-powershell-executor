@@ -29,13 +29,19 @@ jobs:
         run: |
           $tokens = $null
           $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Join-Path $PWD 'Start-OwnerPowerShellExecutor.ps1'),
-            [ref]$tokens, [ref]$errors)
-          if (@($errors).Count -ne 0) { throw 'EXECUTOR_POWERSHELL_PARSE_FAILED' }
+          foreach ($script in @('Start-OwnerPowerShellExecutor.ps1','Assert-ReleasePrivateHost.ps1')) {
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Join-Path $PWD $script), [ref]$tokens, [ref]$errors)
+            if (@($errors).Count -ne 0) { throw 'EXECUTOR_POWERSHELL_PARSE_FAILED' }
+          }
           Write-Host 'EXECUTOR_POWERSHELL_PARSE_PASS'
       - name: Windows machine secret containment and ACL negatives
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           & .\tests\Test-MachineSecretPaths.ps1
+      - name: Explicit owner release session selection
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          & .\tests\Test-ReleaseLauncher.ps1

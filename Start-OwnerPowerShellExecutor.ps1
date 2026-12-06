@@ -17,7 +17,9 @@ param(
     [Parameter()][string]$MachineBearerFile,
     [Parameter()][string]$MachineProofFile,
     [Parameter()][string]$MachineActor,
-    [Parameter()][string]$MachineTarget
+    [Parameter()][string]$MachineTarget,
+    [switch]$ReleaseHandoff,
+    [string]$ResumeOriginal
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -58,13 +60,39 @@ if ($machineSelected.Count -eq 4) {
         '--machine-proof-file',$MachineProofFile,
         '--machine-actor',$MachineActor,'--machine-target',$MachineTarget)
 }
+function Select-FortisOwnerReleaseSession {
+    param([bool]$ProtectedRootPresent,[bool]$Explicit,[bool]$ResumeRequested,[bool]$Redirected)
+    if($Explicit){return 'protected'}
+    if(-not $ProtectedRootPresent){
+        if($ResumeRequested){throw 'RELEASE_RESUME_INVALID'}
+        return 'legacy'
+    }
+    # The existing Script Center entry supplies no new flags. Presence
+    # of provisioned material is not permission to activate it.
+    if($ResumeRequested -or $Redirected){throw 'RELEASE_PROTECTED_MODE_CONFIRMATION_REQUIRED'}
+    Write-Host 'Protected CHECK session: generic shell writes are paused, receipt reads remain available.'
+    Write-Host 'Cancelling starts neither listener. An enrolled profile never silently falls back to legacy writes.'
+    $Selection=Read-Host 'Type START PROTECTED CHECK to start this session'
+    if($Selection -cne 'START PROTECTED CHECK'){return 'cancel'}
+    return 'protected'
+}
+$releaseArgs=@()
+$protectedRoot=Join-Path $env:LOCALAPPDATA 'Fortis\OwnerShell\release-handoff'
+$sessionMode=Select-FortisOwnerReleaseSession -ProtectedRootPresent (Test-Path -LiteralPath $protectedRoot) `
+    -Explicit ([bool]$ReleaseHandoff) -ResumeRequested ([bool]$ResumeOriginal) -Redirected ([Console]::IsInputRedirected)
+if($sessionMode -ceq 'cancel'){Write-Host 'RELEASE_PROTECTED_SESSION_CANCELLED';return}
+if($sessionMode -ceq 'protected'){$ReleaseHandoff=[switch]$true;$releaseArgs=@('--release-handoff')}
+if($ResumeOriginal){
+    if(-not $ReleaseHandoff -or ($ResumeOriginal -cnotin @('current','preparation') -and $ResumeOriginal -cnotmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')){throw 'RELEASE_RESUME_INVALID'}
+    $releaseArgs+=@('--resume-original',$ResumeOriginal)
+}
 $source = Split-Path -Parent $MyInvocation.MyCommand.Path
 $py = (Get-Command py.exe -CommandType Application -ErrorAction Stop).Source
 Push-Location -LiteralPath $source
 try {
     & $py -3 -m fortis_powershell_executor.owner_shell --bind $Bind --port ([string]$Port) `
         --cert $ServerCert --key $ServerKey --client-ca $ClientCA `
-        --secret-file $SecretFile --receipt-db $ReceiptDb @machineArgs
+        --secret-file $SecretFile --receipt-db $ReceiptDb @machineArgs @releaseArgs
     if ($LASTEXITCODE -ne 0) { throw 'OWNER_SHELL_EXIT_FAILED' }
 }
 finally { Pop-Location }

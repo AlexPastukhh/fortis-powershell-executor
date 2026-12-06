@@ -49,21 +49,42 @@ def exact_request(payload):
 
 class ShellWorker:
     """Durable no-retry receipts for one-shot PowerShell operations."""
-    def __init__(self, receipt_db, *, runner=None):
+    def __init__(self, receipt_db, *, runner=None, release_boundary=None, existing_ledger=None, observation=None):
+        self.release_boundary=release_boundary
         self.path = Path(receipt_db)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.existing_ledger=existing_ledger
+        self.observation=observation
         self.lock = threading.Lock()
         self.runner = runner or self._powershell
-        with self._db() as db:
-            db.execute('CREATE TABLE IF NOT EXISTS shell_receipts ('
-                       'request_id TEXT PRIMARY KEY, command_sha256 TEXT NOT NULL, '
-                       'state TEXT NOT NULL, result TEXT)')
+        if existing_ledger is not None:
+            from .existing_ledger import ExistingLedger,ContinuingLegacyLedger
+            if (type(existing_ledger) not in (ExistingLedger,ContinuingLegacyLedger) or not existing_ledger.readonly
+                    or existing_ledger.path!=self.path or release_boundary is None
+                    or release_boundary.shell_disabled!=(type(existing_ledger) is ExistingLedger)
+                    or (type(existing_ledger) is ContinuingLegacyLedger and observation is None)):
+                raise ShellDenied('RELEASE_LEGACY_LEDGER_CONFIG')
+            if release_boundary.shell_disabled:
+                with self._db():pass
+        else:
+            if release_boundary is not None and release_boundary.shell_disabled:
+                raise ShellDenied('RELEASE_LEGACY_LEDGER_REQUIRED')
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self._db() as db:
+                db.execute('CREATE TABLE IF NOT EXISTS shell_receipts ('
+                           'request_id TEXT PRIMARY KEY, command_sha256 TEXT NOT NULL, '
+                           'state TEXT NOT NULL, result TEXT)')
 
     @contextmanager
     def _db(self):
         # sqlite3.Connection.__exit__ commits or rolls back, but does NOT
         # close the file handle. Close deterministically: Windows refuses
         # temporary DB cleanup / controlled migration with an open handle.
+        if self.existing_ledger is not None:
+            from .existing_ledger import LedgerDenied
+            try:
+                with self.existing_ledger.connect() as db:yield db
+            except LedgerDenied as exc:raise ShellDenied(str(exc)) from exc
+            return
         db = sqlite3.connect(str(self.path), timeout=15)
         try:
             db.execute('PRAGMA synchronous=FULL')
@@ -72,12 +93,36 @@ class ShellWorker:
         finally:
             db.close()
 
+    @contextmanager
+    def _mutation(self,ident,sha,**kwargs):
+        from .existing_ledger import ContinuingLegacyLedger,LedgerDenied
+        if type(self.existing_ledger) is ContinuingLegacyLedger:
+            try:
+                with self.existing_ledger.mutate(ident,sha,**kwargs) as db:yield db
+            except LedgerDenied as exc:raise ShellDenied(str(exc)) from exc
+        else:
+            with self._db() as db:
+                if kwargs['stage']=='RESERVE':db.execute('BEGIN IMMEDIATE')
+                yield db
+
     @staticmethod
-    def _powershell(command):
+    def _powershell(command,*,observation=None):
         if os.name != 'nt':
             raise ShellDenied('WINDOWS_REQUIRED')
         # Use UTF-8 for PowerShell's redirected stdout/stderr on Windows.
         wrapped = '[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)\n' + command
+        if observation is not None:
+            event,attached=observation
+            if re.fullmatch(r'Local\\FortisShell-[0-9a-f]{32}-start',event) is None:
+                raise ShellDenied('SHELL_JOB_IDENTITY_INVALID')
+            # Parse the caller's command only AFTER assignment and durable
+            # identity. A using-module directive must not run at startup.
+            payload=base64.b64encode(wrapped.encode('utf-16le')).decode('ascii')
+            wrapped=("try{$gate=[Threading.EventWaitHandle]::OpenExisting('"+event+"');"
+                     "if(-not $gate.WaitOne(30000)){exit 125};$gate.Dispose()}catch{exit 125};"
+                     "$payload=$env:FORTIS_SHELL_PAYLOAD;Remove-Item Env:FORTIS_SHELL_PAYLOAD;"
+                     "& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString("
+                     "[Convert]::FromBase64String($payload))))")
         encoded = base64.b64encode(wrapped.encode('utf-16le')).decode('ascii')
         # Fixed argv; never use shell=True or prepend interpreter code supplied
         # from the network. Script runs without a PowerShell profile or stdin.
@@ -87,6 +132,7 @@ class ShellWorker:
         env = {key: value for key, value in os.environ.items()
                if not any(part in key.upper() for part in (
                    'TOKEN', 'SECRET', 'PASSWORD', 'FORTIS_', 'GITHUB_', 'GH_', 'AUTH', 'KEY'))}
+        if observation is not None:env['FORTIS_SHELL_PAYLOAD']=payload
         # A caller may still read files or launch children under this account.
         # This intentionally does not claim isolation or a security sandbox.
         # Limit captured output while actively draining both pipes. On large
@@ -98,6 +144,7 @@ class ShellWorker:
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    env=env, cwd=str(Path.home()),
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        if observation is not None:attached(process)
         def drain(stream, index):
             try:
                 while True:
@@ -169,6 +216,21 @@ class ShellWorker:
             'requestId': request_id, 'state': row[0]}
 
     def run(self, payload, *, machine_claims=None):
+        if self.release_boundary is None:
+            return self._run(payload,machine_claims=machine_claims)
+        from .release_effect_boundary import HostEffectBoundary
+        from .release_handoff import ReleaseDenied
+        try:
+            if type(self.release_boundary) is not HostEffectBoundary:
+                raise ReleaseDenied('RELEASE_BOUNDARY_CONFIG')
+            with self.release_boundary.hold():
+                if self.release_boundary.shell_allowed() is not True:
+                    raise ReleaseDenied('RELEASE_HOST_EFFECT_DENIED')
+                return self._run(payload,machine_claims=machine_claims)
+        except ReleaseDenied as exc:
+            raise ShellDenied(str(exc)) from exc
+
+    def _run(self, payload, *, machine_claims=None):
         # machine_claims may only come from the verified machine HTTP route.
         # Owner-only callers continue using the unchanged two-field contract.
         checked = exact_request(payload)
@@ -185,23 +247,18 @@ class ShellWorker:
                 'actor': machine_claims['actor'], 'target': machine_claims['target'],
                 'coreFingerprint': machine_claims['coreFingerprint']},
                 sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+        binding_row=None if binding is None else [request_id,machine_claims['actor'],machine_claims['target'],
+                                                machine_claims['coreFingerprint'],binding]
         with self.lock:
-            with self._db() as db:
-                db.execute('BEGIN IMMEDIATE')
-                if binding is not None:
-                    # Same CURRENT receipt DB. One additive table for machine
-                    # binding; creation and reservation share a transaction.
-                    db.execute('CREATE TABLE IF NOT EXISTS shell_machine_bindings ('
-                               'request_id TEXT PRIMARY KEY, actor TEXT NOT NULL, '
-                               'target TEXT NOT NULL, core_fingerprint TEXT NOT NULL, '
-                               'binding_sha256 TEXT NOT NULL)')
+            with self._mutation(request_id,sha,stage='RESERVE',binding=binding_row) as db:
                 prior = db.execute('SELECT command_sha256,state,result FROM shell_receipts WHERE request_id=?',
                                    (request_id,)).fetchone()
                 if prior is not None:
                     if binding is not None:
+                        exists=db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shell_machine_bindings'").fetchone()
                         found = db.execute(
                             'SELECT binding_sha256 FROM shell_machine_bindings WHERE request_id=?',
-                            (request_id,)).fetchone()
+                            (request_id,)).fetchone() if exists else None
                         if found is None or not hmac.compare_digest(found[0], binding):
                             raise ShellDenied('MACHINE_RECEIPT_BINDING_DENIED')
                     if prior[0] != sha:
@@ -216,12 +273,17 @@ class ShellWorker:
                 db.execute('INSERT INTO shell_receipts VALUES (?,?,?,NULL)',
                            (request_id, sha, 'DISPATCHED'))
                 if binding is not None:
+                    db.execute('CREATE TABLE IF NOT EXISTS shell_machine_bindings ('
+                               'request_id TEXT PRIMARY KEY, actor TEXT NOT NULL, '
+                               'target TEXT NOT NULL, core_fingerprint TEXT NOT NULL, '
+                               'binding_sha256 TEXT NOT NULL)')
                     db.execute('INSERT INTO shell_machine_bindings VALUES (?,?,?,?,?)',
                                (request_id, machine_claims['actor'],
                                 machine_claims['target'], machine_claims['coreFingerprint'],
                                 binding))
             try:
-                result = self.runner(command)
+                result = (self.observation.run(request_id,sha,command,self.runner)
+                          if self.observation is not None else self.runner(command))
                 if (type(result) is not dict or type(result.get('exitCode')) is not int or
                         type(result.get('stdout')) is not str or type(result.get('stderr')) is not str):
                     raise ValueError('INVALID_RUNNER_RESULT')
@@ -237,9 +299,10 @@ class ShellWorker:
                 receipt = {'requestId': request_id, 'state': 'UNCERTAIN',
                            'commandSha256': sha, 'error': 'SHELL_OUTCOME_UNCONFIRMED',
                            'checkedAt': datetime.now(timezone.utc).isoformat(timespec='seconds')}
-            with self._db() as db:
+            raw=json.dumps(receipt)
+            with self._mutation(request_id,sha,stage='RESULT',receipt=raw) as db:
                 db.execute('UPDATE shell_receipts SET state=?,result=? WHERE request_id=?',
-                           (receipt['state'], json.dumps(receipt), request_id))
+                           (receipt['state'], raw, request_id))
             return receipt
 
 
@@ -320,6 +383,9 @@ class ShellHandler(BaseHTTPRequestHandler):
         return hmac.compare_digest(actual, 'Bearer ' + self.server.secret)
 
     def do_GET(self):
+        from .release_handoff_http import dispatch
+        if dispatch(self,'GET'):
+            return
         machine_match = re.fullmatch(r'/machine-shell/v1/results/([0-9a-f-]{36})',
                                      self.path)
         if machine_match:
@@ -338,7 +404,9 @@ class ShellHandler(BaseHTTPRequestHandler):
             self.reply(HTTPStatus.UNAUTHORIZED, {'error': 'OWNER_SHELL_AUTH_REQUIRED'})
             return
         if self.path == '/owner-shell/v1/capabilities':
-            self.reply(HTTPStatus.OK, {'schemaVersion': 1, 'oneShot': True, 'windows': True,
+            boundary=self.server.worker.release_boundary
+            self.reply(HTTPStatus.OK, {'schemaVersion': 1,
+                                       'oneShot': boundary is None or not boundary.shell_disabled, 'windows': True,
                                        'analyzer': False, 'externalAI': False})
             return
         match = re.fullmatch(r'/owner-shell/v1/results/([0-9a-f-]{36})', self.path)
@@ -351,6 +419,9 @@ class ShellHandler(BaseHTTPRequestHandler):
         self.reply(HTTPStatus.NOT_FOUND, {'error': 'ROUTE_NOT_FOUND'})
 
     def do_POST(self):
+        from .release_handoff_http import dispatch
+        if dispatch(self,'POST'):
+            return
         if self.path == '/machine-shell/v1/execute':
             return self.machine_post()
         if not self.authorized():
@@ -393,13 +464,17 @@ class ShellHandler(BaseHTTPRequestHandler):
     do_PATCH = do_DELETE = do_PUT
 
 
-def start_owner_shell(bind, port, cert, key, client_ca, secret_file, receipt_db,
-                      *, machine_bearer_file=None, machine_proof_file=None,
-                      machine_actor=None, machine_target=None):
+def require_owner_windows():
     if os.name != 'nt':
         raise ShellDenied('WINDOWS_REQUIRED')
     if ctypes.windll.shell32.IsUserAnAdmin():
         raise ShellDenied('OWNER_SHELL_ELEVATED_DENIED')
+
+
+def start_owner_shell(bind, port, cert, key, client_ca, secret_file, receipt_db,
+                      *, machine_bearer_file=None, machine_proof_file=None,
+                      machine_actor=None, machine_target=None, release_handoff=False, start_consumer=True):
+    require_owner_windows()
     if not all((cert, key, client_ca, secret_file, receipt_db)):
         raise ShellDenied('OWNER_SHELL_TLS_CONFIG_REQUIRED')
     secret = Path(secret_file).read_text(encoding='ascii').strip()
@@ -434,6 +509,20 @@ def start_owner_shell(bind, port, cert, key, client_ca, secret_file, receipt_db,
                 hmac.compare_digest(machine_bearer, secret) or
                 machine_key == machine_bearer.encode('ascii')):
             raise ShellDenied('MACHINE_SHELL_CONFIG_INVALID')
+    from .protected_release_host import host_root,ProtectedHost
+    release_root=host_root()
+    if type(release_handoff) is not bool or (not release_handoff and (release_root.exists() or release_root.is_symlink())):
+        raise ShellDenied('RELEASE_PROTECTED_MODE_REQUIRED')
+    host=ProtectedHost(release_root,receipt_db) if release_handoff else None
+    if host is not None:
+        if (host.bearer==secret or host.key==secret.encode('ascii') or
+            (all(supplied) and (host.bearer==machine_bearer or host.key==machine_key
+                              or host.key==machine_bearer.encode('ascii') or host.bearer.encode('ascii')==machine_key))):
+            raise ShellDenied('RELEASE_CREDENTIAL_REUSE_DENIED')
+    worker = ShellWorker(receipt_db,release_boundary=host.boundary if host else None,
+                         existing_ledger=host.legacy_ledger if host else None,
+                         observation=host.shell_observation if host else None)
+    release_binding=host.bind(worker) if host is not None else None
     listener = ThreadingHTTPServer((bind, port), ShellHandler)
     listener.daemon_threads = True
     listener.machine_enabled = bool(all(supplied))
@@ -442,7 +531,13 @@ def start_owner_shell(bind, port, cert, key, client_ca, secret_file, receipt_db,
         listener.machine_proof_key = machine_key
         listener.machine_actor = machine_actor
         listener.machine_target = machine_target
-    listener.worker = ShellWorker(receipt_db)
+    listener.worker = worker
+    if host is not None:
+        listener.release_handoff=release_binding
+        listener.release_stop=threading.Event()
+        listener.release_consumer=threading.Thread(target=host.consume,args=(listener.release_stop,),
+            daemon=True,name='ordinary-check-worker')
+    else:listener.release_handoff=None
     listener.expected_host = 'host.docker.internal:' + str(port)
     listener.secret = secret
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -451,6 +546,7 @@ def start_owner_shell(bind, port, cert, key, client_ca, secret_file, receipt_db,
     context.load_verify_locations(cafile=client_ca)
     context.verify_mode = ssl.CERT_REQUIRED
     listener.socket = context.wrap_socket(listener.socket, server_side=True)
+    if host is not None and start_consumer:listener.release_consumer.start()
     return listener
 
 
@@ -461,7 +557,10 @@ def main(argv=None):
     for name in ('machine-bearer-file', 'machine-proof-file', 'machine-actor',
                  'machine-target'):
         parser.add_argument('--' + name, required=False, default=None)
+    parser.add_argument('--release-handoff',action='store_true')
+    parser.add_argument('--resume-original')
     args = parser.parse_args(argv)
+    if args.resume_original and not args.release_handoff:parser.error('RELEASE_RESUME_REQUIRES_PROTECTED_MODE')
     if not 1024 <= int(args.port) <= 65535:
         parser.error('PORT_INVALID')
     with start_owner_shell(
@@ -469,12 +568,29 @@ def main(argv=None):
             args.secret_file, args.receipt_db,
             machine_bearer_file=args.machine_bearer_file,
             machine_proof_file=args.machine_proof_file,
-            machine_actor=args.machine_actor, machine_target=args.machine_target) as server:
+            machine_actor=args.machine_actor, machine_target=args.machine_target,release_handoff=args.release_handoff,start_consumer=not args.resume_original) as server:
         if server.machine_enabled:
             print('OWNER_SHELL_MTLS_READY (machine ASK proof verifier enabled; non-admin)', flush=True)
         else:
             print('OWNER_SHELL_MTLS_READY (no browser or machine API; do not run elevated)', flush=True)
-        server.serve_forever()
+        try:
+            if args.resume_original:
+                host=server.release_handoff.host
+                if args.resume_original=='preparation':
+                    from .release_handoff import need
+                    if host._preparation_candidate() is not None:
+                        need(host.settle_materials() is not False,'RELEASE_PREPARATION_WAIT')
+                    else:
+                        need(host._resource_candidate() is not None,'RELEASE_PREPARATION_ORIGINAL_UNRESOLVED')
+                        host.prepare_registered()
+                else:host.worker.continue_original(args.resume_original)
+            else:server.serve_forever()
+        finally:
+            if getattr(server,'release_handoff',None) is not None:
+                server.release_stop.set()
+                # Never kill an original controller or mark it unused on
+                # listener shutdown. The child owns its inherited lease.
+                if server.release_consumer.is_alive():server.release_consumer.join(timeout=1)
 
 
 if __name__ == '__main__':
