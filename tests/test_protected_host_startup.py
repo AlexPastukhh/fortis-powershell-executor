@@ -4,7 +4,7 @@ Windows SID/ACL, native handle and TLS are controlled platform seams. No
 Windows command is run, no installed material is read. The fixture uses
 the real existing-only SQLite connections and the real host binding.
 """
-from contextlib import contextmanager,redirect_stdout
+from contextlib import closing,contextmanager,redirect_stdout
 from io import StringIO
 import hashlib
 import json
@@ -18,11 +18,37 @@ from unittest.mock import patch
 import uuid
 
 from fortis_powershell_executor import owner_shell,protected_release_host as host
-from fortis_powershell_executor.existing_ledger import ExistingLedger,LedgerDenied,legacy_history
+from fortis_powershell_executor.existing_ledger import ExistingLedger,LedgerDenied,legacy_history,file_lease
 from fortis_powershell_executor.release_handoff import ReleaseHandoffStore,ReleaseDenied,digest,canonical
 from test_release_handoff import KEY,OWNER,ACTOR,claims,signed
 
 def uid():return str(uuid.uuid4())
+
+class FileLeaseTests(unittest.TestCase):
+    def test_caller_denial_preserved_and_native_lease_released(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'existing.sqlite'
+            path.write_bytes(b'fixture')
+            original=ReleaseDenied('FIXTURE_CALLER_DENIED')
+            with self.assertRaises(ReleaseDenied) as caught:
+                with file_lease(path):raise original
+            self.assertIs(caught.exception,original)
+            # On Windows an outstanding no-delete handle prevents unlink.
+            path.unlink()
+            self.assertFalse(path.exists())
+
+    def test_acquisition_failure_is_not_caller_denial(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/'absent.sqlite'
+            if os.name=='nt':
+                with self.assertRaisesRegex(LedgerDenied,'RELEASE_HOST_BUSY_OR_LOCK_UNAVAILABLE') as caught:
+                    with file_lease(path):self.fail('missing file opened')
+                self.assertIsInstance(caught.exception.__cause__,ReleaseDenied)
+            else:
+                with self.assertRaises(FileNotFoundError):
+                    with file_lease(path):self.fail('missing file opened')
+            self.assertFalse(path.exists())
 
 class ProtectedStartupTests(unittest.TestCase):
     def setUp(self):
@@ -713,7 +739,7 @@ class ProtectedStartupTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseDenied,'RELEASE_LEDGER_IDENTITY_CHANGED'):self.manual()
         self.release.unlink();original.rename(self.release)
         self.assertEqual(row,store.status(self.job['actionId'],owner=OWNER,actor=ACTOR))
-        with sqlite3.connect(self.release) as db:db.execute('DELETE FROM release_approvals')
+        with closing(sqlite3.connect(self.release)) as db, db:db.execute('DELETE FROM release_approvals')
         with self.assertRaisesRegex(ReleaseDenied,'RELEASE_LEDGER_HISTORY_UNCONFIRMED'):
             store.status(self.job['actionId'],owner=OWNER,actor=ACTOR)
         with self.assertRaises(ReleaseDenied):self.open()
@@ -735,7 +761,7 @@ class ProtectedStartupTests(unittest.TestCase):
 
     def test_legacy_unresolved_or_modified_history_denies_startup_and_admission(self):
         server=self.open()
-        with sqlite3.connect(self.legacy) as db:
+        with closing(sqlite3.connect(self.legacy)) as db, db:
             db.execute("INSERT INTO shell_receipts VALUES (?,?,?,NULL)",(uid(),'3'*64,'DISPATCHED'))
         with self.assertRaisesRegex(owner_shell.ShellDenied,'RELEASE_LEGACY_LEDGER_CHANGED'):
             server.release_handoff.store.accept(self.job,self.proof())
@@ -766,7 +792,7 @@ class ProtectedStartupTests(unittest.TestCase):
             call.assert_not_called()
 
     def test_existing_corrupt_legacy_receipt_not_rebound(self):
-        with sqlite3.connect(self.legacy) as db:
+        with closing(sqlite3.connect(self.legacy)) as db, db:
             db.execute("UPDATE shell_receipts SET result='{}' WHERE request_id=?",(self.oldid,))
         # Even a new observation of damaged bytes is not a valid history.
         self.profile['ledgerPins']['legacy']=ExistingLedger.observe(self.legacy,readonly=True)

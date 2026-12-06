@@ -6,7 +6,7 @@ connection. POSIX is a local fixture of the identity checks, not a Windows
 ACL/lifetime proof. An immutable legacy snapshot is also pinned by digest.
 No enrollment, migration, repair, or creation is performed here.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -32,9 +32,12 @@ def file_lease(path):
     if os.name=='nt':
         from .windows_release_lifetime import ledger_file
         from .release_handoff import ReleaseDenied
-        try:
-            with ledger_file(path) as pair:yield pair
-        except ReleaseDenied as exc:raise LedgerDenied(str(exc)) from exc
+        with ExitStack() as stack:
+            try:pair=stack.enter_context(ledger_file(path))
+            except ReleaseDenied as exc:raise LedgerDenied(str(exc)) from exc
+            # Only acquisition errors belong to the ledger adapter. Preserve
+            # the caller's own domain exception and release the native lease.
+            yield pair
         return
     require(os.name=='posix','RELEASE_LEDGER_IDENTITY_UNSUPPORTED')
     fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)

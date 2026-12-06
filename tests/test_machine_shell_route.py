@@ -154,6 +154,8 @@ class MachineShellHTTPTests(unittest.TestCase):
         from fortis_powershell_executor.release_effect_boundary import HostEffectBoundary
         from fortis_powershell_executor.release_handoff import ReleaseHandoffStore
         root=Path(self.t.name)
+        # Windows opens the already provisioned private lock, never creates it.
+        (root/'effects.lock').touch(mode=0o600,exist_ok=False)
         boundary=HostEffectBoundary(root/'effects.lock',trusted=lambda _:True,normal=lambda:True)
         store=ReleaseHandoffStore(root/'release.sqlite3',key=KEY,admission=lambda *_:None,boundary=boundary,initialize=True)
         self.worker.release_boundary=boundary

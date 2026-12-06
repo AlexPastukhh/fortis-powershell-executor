@@ -1,5 +1,5 @@
 """One typed release action, inert admission/claim, no actual Windows launch."""
-from contextlib import contextmanager
+from contextlib import closing,contextmanager
 import hashlib
 import hmac
 import json
@@ -181,22 +181,22 @@ class HandoffTests(unittest.TestCase):
     def test_missing_epoch_is_not_recreated_over_existing_history(self):
         import sqlite3
         self.accept()
-        with sqlite3.connect(self.path) as d:
+        with closing(sqlite3.connect(self.path)) as d, d:
             d.execute('DROP TABLE release_key_epoch')
         with self.assertRaisesRegex(ReleaseDenied,'RELEASE_KEY_EPOCH_HISTORY_UNBOUND'):
             self.open()
-        with sqlite3.connect(self.path) as d:
+        with closing(sqlite3.connect(self.path)) as d, d:
             self.assertEqual(0,d.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='release_key_epoch'").fetchone()[0])
             self.assertEqual(1,d.execute('SELECT COUNT(*) FROM release_actions').fetchone()[0])
 
     def test_missing_history_table_is_not_recreated(self):
         import sqlite3
         self.accept()
-        with sqlite3.connect(self.path) as d:
+        with closing(sqlite3.connect(self.path)) as d, d:
             d.execute('DROP TABLE release_action_history')
         with self.assertRaisesRegex(ReleaseDenied,'RELEASE_KEY_EPOCH_SCHEMA_CHANGED'):
             self.open()
-        with sqlite3.connect(self.path) as d:
+        with closing(sqlite3.connect(self.path)) as d, d:
             self.assertEqual(0,d.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='release_action_history'").fetchone()[0])
 
     def test_missing_store_never_reinitialized_on_restart(self):
