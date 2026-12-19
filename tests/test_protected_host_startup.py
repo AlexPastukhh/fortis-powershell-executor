@@ -135,6 +135,9 @@ class ProtectedStartupTests(unittest.TestCase):
     def manual(self):
         with redirect_stdout(StringIO()) as out:host.manual_admission()
         return out.getvalue().strip()
+    def manual_maintenance(self):
+        with redirect_stdout(StringIO()) as out:host.maintenance_admission()
+        return out.getvalue().strip()
     def proof(self,stage='accept'):
         return signed(claims(self.job,now=int(time.time())),stage)
 
@@ -715,6 +718,27 @@ class ProtectedStartupTests(unittest.TestCase):
         self.assertEqual(self.oldreceipt,second.worker.status(self.oldid))
         self.assertEqual(self.profile['ledgerPins']['legacy'],ExistingLedger.observe(self.legacy,readonly=True))
         print('PROTECTED_STARTUP_ORIGINAL_LEDGER_PASS',self.job['releaseId'],self.job['actionId'],self.oldid,flush=True)
+
+    def test_maintenance_admission_ignores_controller_revision_and_acl(self):
+        self.open()
+        original=self.controller.read_bytes()
+        original_private=host.private
+        def deny_controller(path):
+            if Path(path)==self.controller:raise ReleaseDenied('RELEASE_PROTECTED_HOST_REQUIRED')
+            return original_private(path)
+        with patch.object(host,'private',side_effect=deny_controller):
+            with self.assertRaises(ReleaseDenied):self.manual()
+            self.assertEqual(self.manual_maintenance(),'FORTIS_RELEASE_MANUAL_ADMISSION_PASS')
+        self.controller.write_text('# evolved controller fixture')
+        with self.assertRaises(ReleaseDenied):self.manual()
+        self.assertEqual(self.manual_maintenance(),'FORTIS_RELEASE_MANUAL_ADMISSION_PASS')
+        self.controller.write_bytes(original)
+
+    def test_maintenance_admission_preserves_unresolved_delivery_guard(self):
+        server=self.open()
+        server.release_handoff.store.accept(self.job,self.proof())
+        with self.assertRaisesRegex(ReleaseDenied,'RELEASE_HANDOFF_UNRESOLVED'):
+            self.manual_maintenance()
 
     def test_legacy_loss_replacement_and_no_recreation(self):
         server=self.open()
