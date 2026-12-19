@@ -74,7 +74,13 @@ The existing launcher selects protected mode only by explicit owner choice
 (or explicit switch). When the protected root exists, cancel/noninteractive
 startup must not silently fall back to legacy writes. The stock controller
 owns CHECK and inherits the native share-none host.lock handle; manual stock
-writers use the same exclusion and verify both ledgers. The explicit ordinary mode keeps generic owner/machine writes available in
+writers use the same exclusion and verify both ledgers. Manual stock release
+actions use the read-only `--manual-admission` guard, which verifies the exact
+pinned controller bytes and private ACL. Stock owner maintenance cleanup uses
+`--maintenance-admission` under the same host/controller exclusion: it keeps
+profile, ledger, preparation, delivery, legacy and shell-conflict checks, but
+does not require the evolving source controller file or ACL to match the
+release profile pin. The explicit ordinary mode keeps generic owner/machine writes available in
 NORMAL under existing policy, host lease, live scoped holds and ledger guard.
 Conflicting ingress is denied during maintenance. Scoped status remains
 available; fixture-status-only reports oneShot=false.

@@ -158,8 +158,9 @@ def drift_predecessor_checked(entry,actions):
 
 
 class ProtectedHost:
-    def __init__(self,root,shell_db,*,manual=False):
+    def __init__(self,root,shell_db,*,manual=False,verify_controller=True):
         self.root=Path(root);self.shell_db=Path(shell_db)
+        self.verify_controller=verify_controller
         from .owner_shell import require_owner_windows
         require_owner_windows()
         need(self.root==host_root(),ERROR)
@@ -235,7 +236,8 @@ class ProtectedHost:
         need(strict(read(self.root/'profile.json'))==self.profile
              and read(self.root/'proof-key',limit=4096)==self.key
              and read(self.root/'bearer',limit=256).decode('ascii').strip()==self.bearer,ERROR)
-        need(hashlib.sha256(read(self.controller,limit=4*MAX)).hexdigest()==self.profile['controllerSha256'],ERROR)
+        if self.verify_controller:
+            need(hashlib.sha256(read(self.controller,limit=4*MAX)).hexdigest()==self.profile['controllerSha256'],ERROR)
         for k in ('config','probes'):
             need(hashlib.sha256(read(Path(self.profile['settings'][k]))).hexdigest()==
                  self.profile['settings'][k+'Sha256'],ERROR)
@@ -1296,13 +1298,13 @@ def original_manual_recovery(host,store,db,action,attempt_record):
              'RELEASE_HANDOFF_ORIGINAL_RECOVERY_REQUIRED')
 
 
-def manual_admission(action=None,attempt_record=None):
+def manual_admission(action=None,attempt_record=None,*,verify_controller=True):
     """Only invoked by the stock controller while it owns host.lock.
     Read-only verification; no creation, migration, or state transition.
     """
     root=host_root()
     profile=strict(read(root/'profile.json'))
-    host=ProtectedHost(root,profile['shellReceiptDb'],manual=True)
+    host=ProtectedHost(root,profile['shellReceiptDb'],manual=True,verify_controller=verify_controller)
     store=ReleaseHandoffStore(root/'release.sqlite',key=host.key,admission=host.admission,
                  boundary=host.boundary,ledger_pin=host.release_pin,inspect_only=True)
     host.store=store
@@ -1321,8 +1323,21 @@ def manual_admission(action=None,attempt_record=None):
     if host.shell_observation is not None:need(host.shell_observation.conflict(refresh=False) is None,'RELEASE_SHELL_EFFECT_UNRESOLVED')
     print('FORTIS_RELEASE_MANUAL_ADMISSION_PASS')
 
+def maintenance_admission():
+    """Read-only stock maintenance admission while host.lock is held.
+
+    Like manual_admission, but does not require the evolving source
+    controller to match the release-profile controller pin or private ACL.
+    All profile/ledger/preparation/delivery/legacy/shell guards remain.
+    """
+    manual_admission(verify_controller=False)
+
 if __name__=='__main__':
     import sys
     args=sys.argv[1:]
-    need(args and args[0]=='--manual-admission' and len(args) in (1,2,3),ERROR)
-    manual_admission(*args[1:])
+    need(args and args[0] in ('--manual-admission','--maintenance-admission') and len(args) in (1,2,3),ERROR)
+    if args[0]=='--maintenance-admission':
+        need(len(args)==1,ERROR)
+        maintenance_admission()
+    else:
+        manual_admission(*args[1:])
